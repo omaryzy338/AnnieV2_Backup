@@ -2,6 +2,13 @@ import React, { useState, useEffect, useRef } from "react";
 import { useNavigate } from "react-router-dom";
 import axios from "../../api/axiosConfig";
 import { resolveMediaUrl } from "../../utils/media";
+import { fullName, initials, money } from "../../utils/format";
+import { EVENTO_DATOS, EVENTO_PERFIL } from "../../utils/eventos";
+import { esDueno, leerUsuario, nombreRol } from "../../utils/sesion";
+
+// Al enfocar el buscador se vuelven a pedir productos y clientes, pero como
+// mucho una vez cada 30 s para no repetir peticiones en cada clic
+const REFRESCO_MS = 30 * 1000;
 
 const TopBar = ({ isMobile, onMenuToggle }) => {
   const [busqueda, setBusqueda]   = useState("");
@@ -9,31 +16,59 @@ const TopBar = ({ isMobile, onMenuToggle }) => {
   const [productos, setProductos] = useState([]);
   const [clientes, setClientes]   = useState([]);
   const [logoUrl, setLogoUrl]     = useState(null);
-  const wrapperRef = useRef(null);
-  const navigate   = useNavigate();
+  const [user, setUser]           = useState(leerUsuario);
+  const wrapperRef  = useRef(null);
+  const ultimaCarga = useRef(0); // momento de la última carga de productos/clientes
+  const navigate    = useNavigate();
 
-  const user         = JSON.parse(localStorage.getItem("user") || "{}");
-  const inicial      = user.name ? user.name.charAt(0).toUpperCase() : "?";
-  const nombreCompleto = user.name ? `${user.name} ${user.lastName || ""}`.trim() : null;
+  const inicial      = user.name ? initials(user) : "?";
+  const nombreCompleto = user.name ? fullName(user) : null;
 
-  // Carga datos una sola vez al montar
+  // Productos y clientes para el buscador. Las páginas eliminan o crean
+  // registros mientras la barra sigue montada, así que se recargan al
+  // enfocar el buscador y cuando una página avisa que cambió algo.
+  const cargarBusqueda = async () => {
+    ultimaCarga.current = Date.now();
+    try {
+      const [rP, rC] = await Promise.all([axios.get("/products"), axios.get("/clients")]);
+      setProductos(rP.data);
+      setClientes(rC.data);
+    } catch {
+      // sin conexión: se queda la lista anterior y se reintenta en el próximo foco
+      ultimaCarga.current = 0;
+    }
+  };
+
+  const cargarLogo = async () => {
+    try {
+      const res = await axios.get("/profile");
+      setLogoUrl(resolveMediaUrl(res.data.business?.logo));
+    } catch {
+      // sin conexión: se muestra la inicial
+    }
+  };
+
+  // Carga inicial + avisos de las páginas: Mi Negocio cambia el nombre o el
+  // logo (releer la sesión y el perfil); Productos, Clientes, Ventas y
+  // Créditos crean, editan o eliminan registros (releer el buscador)
   useEffect(() => {
-    const cargar = async () => {
-      try {
-        const [rP, rC, rPerfil] = await Promise.all([
-          axios.get("/products"),
-          axios.get("/clients"),
-          axios.get("/profile")
-        ]);
-        setProductos(rP.data);
-        setClientes(rC.data);
+    cargarBusqueda();
+    cargarLogo();
 
-        setLogoUrl(resolveMediaUrl(rPerfil.data.business?.logo));
-      } catch {
-        // ignore
-      }
+    const onPerfilActualizado = () => {
+      setUser(leerUsuario());
+      cargarLogo();
     };
-    cargar();
+    const onDatosActualizados = () => cargarBusqueda();
+
+    window.addEventListener(EVENTO_PERFIL, onPerfilActualizado);
+    window.addEventListener(EVENTO_DATOS, onDatosActualizados);
+    return () => {
+      window.removeEventListener(EVENTO_PERFIL, onPerfilActualizado);
+      window.removeEventListener(EVENTO_DATOS, onDatosActualizados);
+    };
+    // Las funciones de carga solo usan setters y refs: basta con montarlo una vez
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Cierra el dropdown al hacer clic fuera
@@ -47,20 +82,31 @@ const TopBar = ({ isMobile, onMenuToggle }) => {
     return () => document.removeEventListener("mousedown", handler);
   }, []);
 
+  // soloDueno: secciones que no se le muestran a un empleado
   const PAGINAS = [
     { label: "Inicio",      ruta: "/dashboard",            icon: "fa-home",        keywords: ["inicio", "home", "dashboard", "principio"] },
     { label: "Productos",   ruta: "/dashboard/productos",   icon: "fa-cube",        keywords: ["productos", "producto", "inventario", "stock", "articulos"] },
     { label: "Ventas",      ruta: "/dashboard/ventas",      icon: "fa-shopping-cart", keywords: ["ventas", "venta", "pedidos", "ordenes", "cobros"] },
     { label: "Clientes",    ruta: "/dashboard/clientes",    icon: "fa-users",       keywords: ["clientes", "cliente", "personas", "compradores"] },
-    { label: "Reportes",    ruta: "/dashboard/reportes",    icon: "fa-bar-chart",   keywords: ["reportes", "reporte", "estadisticas", "graficas", "analisis"] },
-    { label: "Mi Negocio",  ruta: "/dashboard/mi-negocio", icon: "fa-building",    keywords: ["negocio", "empresa", "mi negocio", "perfil negocio", "configuracion"] },
+    { label: "Créditos",    ruta: "/dashboard/creditos",    icon: "fa-credit-card", keywords: ["creditos", "credito", "fiado", "mayoreo", "deudas", "cobrar"] },
+    { label: "Reportes",    ruta: "/dashboard/reportes",    icon: "fa-bar-chart",   keywords: ["reportes", "reporte", "estadisticas", "graficas", "analisis"], soloDueno: true },
+    { label: "Mi Negocio",  ruta: "/dashboard/mi-negocio", icon: "fa-briefcase",   keywords: ["negocio", "empresa", "mi negocio", "perfil negocio", "configuracion"], soloDueno: true },
+    { label: "Empleados",   ruta: "/dashboard/empleados",  icon: "fa-id-badge",    keywords: ["empleados", "empleado", "trabajadores", "personal", "equipo", "vendedores", "cajeros", "usuarios"], soloDueno: true },
   ];
+  const dueno = esDueno(user);
 
   const q         = busqueda.trim().toLowerCase();
   const matchProd = q.length >= 2 ? productos.filter((p) => p.name.toLowerCase().includes(q)).slice(0, 5) : [];
-  const matchCli  = q.length >= 2 ? clientes.filter((c) => `${c.name} ${c.lastName || ""}`.toLowerCase().includes(q)).slice(0, 5) : [];
-  const matchPag  = q.length >= 2 ? PAGINAS.filter((pg) => pg.keywords.some((k) => k.includes(q))) : [];
+  const matchCli  = q.length >= 2 ? clientes.filter((c) => fullName(c).toLowerCase().includes(q)).slice(0, 5) : [];
+  const matchPag  = q.length >= 2
+    ? PAGINAS.filter((pg) => (dueno || !pg.soloDueno) && pg.keywords.some((k) => k.includes(q)))
+    : [];
   const hayResultados = matchProd.length > 0 || matchCli.length > 0 || matchPag.length > 0;
+
+  const handleFocus = () => {
+    if (Date.now() - ultimaCarga.current > REFRESCO_MS) cargarBusqueda();
+    if (q.length >= 2) setShowDrop(true);
+  };
 
   const handleSelect = (ruta) => {
     setBusqueda("");
@@ -88,7 +134,7 @@ const TopBar = ({ isMobile, onMenuToggle }) => {
           placeholder="Buscar productos, clientes..."
           value={busqueda}
           onChange={(e) => { setBusqueda(e.target.value); setShowDrop(true); }}
-          onFocus={() => q.length >= 2 && setShowDrop(true)}
+          onFocus={handleFocus}
           onKeyDown={(e) => e.key === "Escape" && (setShowDrop(false))}
         />
         {busqueda && (
@@ -128,7 +174,7 @@ const TopBar = ({ isMobile, onMenuToggle }) => {
                       {p.brand && <div style={{ fontSize: 11, color: "#9599b3" }}>{p.brand}</div>}
                     </div>
                     <span style={{ color: "#6372ff", fontWeight: 700, fontSize: 13, flexShrink: 0, marginLeft: 8 }}>
-                      ${p.price}
+                      {money(p.price)}
                     </span>
                   </button>
                 ))}
@@ -147,12 +193,12 @@ const TopBar = ({ isMobile, onMenuToggle }) => {
                       background: "linear-gradient(135deg,#6372ff,#5ca9fb)",
                       display: "flex", alignItems: "center", justifyContent: "center",
                       color: "#fff", fontWeight: 700, fontSize: 12 }}>
-                      {c.name ? c.name.charAt(0).toUpperCase() : "?"}
+                      {initials(c)}
                     </div>
                     <div style={{ flex: 1, minWidth: 0, marginLeft: 8 }}>
                       <div style={{ fontWeight: 600, color: "#1a1a2e", fontSize: 13,
                         overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                        {c.name} {c.lastName || ""}
+                        {fullName(c)}
                       </div>
                       {c.phone && <div style={{ fontSize: 11, color: "#9599b3" }}>{c.phone}</div>}
                     </div>
@@ -193,7 +239,7 @@ const TopBar = ({ isMobile, onMenuToggle }) => {
         {nombreCompleto && (
           <div style={{ textAlign: "right" }}>
             <div style={{ fontWeight: 600, fontSize: 14, color: "#1a1a2e" }}>{nombreCompleto}</div>
-            {/* Administrador eliminado */}
+            <span style={styles.rol}>{nombreRol(user)}</span>
           </div>
         )}
         <div style={styles.avatar}>
@@ -303,6 +349,19 @@ const styles = {
     display: "flex",
     alignItems: "center",
     gap: 12,
+  },
+  rol: {
+    display: "inline-block",
+    marginTop: 2,
+    fontSize: 10,
+    fontWeight: 700,
+    color: "#6372ff",
+    background: "#f0f2ff",
+    border: "1px solid #d6dbff",
+    borderRadius: 6,
+    padding: "1px 7px",
+    textTransform: "uppercase",
+    letterSpacing: 0.3,
   },
   avatar: {
     width: 38,

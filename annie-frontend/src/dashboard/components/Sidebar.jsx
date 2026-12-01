@@ -2,51 +2,76 @@ import React, { useEffect, useState } from "react";
 import { NavLink, useNavigate } from "react-router-dom";
 import axios from "../../api/axiosConfig";
 import { resolveMediaUrl } from "../../utils/media";
+import { initials as iniciales } from "../../utils/format";
+import { EVENTO_PERFIL, avisarPerfilActualizado } from "../../utils/eventos";
+import { ROL_DUENO, esDueno, leerUsuario, nombreRol } from "../../utils/sesion";
 
+// soloDueno: secciones que no se le muestran a un empleado
 const links = [
-  { to: "/dashboard",           icon: "fa-home",          label: "Inicio", fontFamily: "Poppins, sans-serif" },
-  { to: "/dashboard/productos",  icon: "fa-cube",          label: "Productos", fontFamily: "Poppins, sans-serif" },
-  { to: "/dashboard/ventas",     icon: "fa-shopping-cart", label: "Ventas", fontFamily: "Poppins, sans-serif" },
-  { to: "/dashboard/clientes",   icon: "fa-users",         label: "Clientes", fontFamily: "Poppins, sans-serif" },
-  { to: "/dashboard/creditos",   icon: "fa-credit-card",   label: "Créditos", fontFamily: "Poppins, sans-serif" },
-  { to: "/dashboard/reportes",   icon: "fa-bar-chart",     label: "Reportes", fontFamily: "Poppins, sans-serif" },
-  { to: "/dashboard/mi-negocio", icon: "fa-briefcase",     label: "Mi Negocio", fontFamily: "Poppins, sans-serif" },
+  { to: "/dashboard",           icon: "fa-home",          label: "Inicio" },
+  { to: "/dashboard/productos",  icon: "fa-cube",          label: "Productos" },
+  { to: "/dashboard/ventas",     icon: "fa-shopping-cart", label: "Ventas" },
+  { to: "/dashboard/clientes",   icon: "fa-users",         label: "Clientes" },
+  { to: "/dashboard/creditos",   icon: "fa-credit-card",   label: "Créditos" },
+  { to: "/dashboard/reportes",   icon: "fa-bar-chart",     label: "Reportes",   soloDueno: true },
+  { to: "/dashboard/mi-negocio", icon: "fa-briefcase",     label: "Mi Negocio", soloDueno: true },
+  { to: "/dashboard/empleados",  icon: "fa-id-badge",      label: "Empleados",  soloDueno: true },
 ];
 
 const Sidebar = ({ isMobile, isOpen, onClose }) => {
   const navigate = useNavigate();
-  const [userData, setUserData] = useState(null);
+  // Se lee desde el primer render para que un empleado no vea, ni por un
+  // instante, las secciones del dueño
+  const [userData, setUserData] = useState(leerUsuario);
   const [businessName, setBusinessName] = useState("Mi Tienda");
   const [businessLogo, setBusinessLogo] = useState(null);
 
   useEffect(() => {
-    const stored = JSON.parse(localStorage.getItem("user") || "{}");
-    setUserData(stored);
-    setBusinessLogo(stored.businessLogo || null);
+    // Lee la sesión guardada; si le falta el nombre o logo del negocio o el
+    // rol (las sesiones anteriores a los empleados no lo guardaban), o se
+    // pide refrescar, los trae del backend
+    const cargar = (refrescar) => {
+      const stored = leerUsuario();
+      setUserData(stored);
+      setBusinessLogo(stored.businessLogo || null);
+      if (stored.businessName) setBusinessName(stored.businessName);
 
-    // Si el token no tiene businessName o logo, lo cargamos del backend
-    if (!stored.businessName || !stored.businessLogo) {
-      axios.get("/profile").then((res) => {
-        const name = res.data.business?.name || "Mi Tienda";
-        const logo = resolveMediaUrl(res.data.business?.logo);
+      if (refrescar || !stored.businessName || !stored.businessLogo || !stored.rol) {
+        axios.get("/profile").then((res) => {
+          const name = res.data.business?.name || "Mi Tienda";
+          const logo = resolveMediaUrl(res.data.business?.logo);
 
-        setBusinessName(name);
-        setBusinessLogo(logo);
+          setBusinessName(name);
+          setBusinessLogo(logo);
 
-        // actualizar localStorage con los datos
-        const updated = {
-          ...stored,
-          businessName: name,
-          businessLogo: logo,
-        };
-        localStorage.setItem("user", JSON.stringify(updated));
-        setUserData(updated);
-      }).catch(() => {
-        if (stored.businessName) setBusinessName(stored.businessName);
-      });
-    } else {
-      setBusinessName(stored.businessName);
-    }
+          // actualizar localStorage con los datos
+          const updated = {
+            ...stored,
+            name: res.data.user?.name || stored.name,
+            lastName: res.data.user?.lastName ?? stored.lastName,
+            // Un usuario sin rol es el dueño (cuentas creadas antes de los empleados)
+            rol: res.data.user?.rol || stored.rol || ROL_DUENO,
+            businessName: name,
+            businessLogo: logo,
+          };
+          localStorage.setItem("user", JSON.stringify(updated));
+          setUserData(updated);
+          // Si con el rol del backend cambia lo que puede hacer, se avisa al
+          // panel y a las páginas para que lo vuelvan a leer (la segunda
+          // lectura ya no cambia nada, así que no se repite)
+          if (esDueno(updated) !== esDueno(stored)) avisarPerfilActualizado();
+        }).catch(() => {
+          // sin conexión: se queda lo que había en localStorage
+        });
+      }
+    };
+
+    cargar(false);
+
+    // Mi Negocio avisa cuando cambian el nombre, el logo o el propietario
+    const onPerfilActualizado = () => cargar(true);
+    window.addEventListener(EVENTO_PERFIL, onPerfilActualizado);
+    return () => window.removeEventListener(EVENTO_PERFIL, onPerfilActualizado);
   }, []);
 
   const handleLogout = () => {
@@ -60,7 +85,8 @@ const Sidebar = ({ isMobile, isOpen, onClose }) => {
     if (isMobile && onClose) onClose();
   };
 
-  const initials = userData?.name ? userData.name[0].toUpperCase() : "U";
+  const initials = userData?.name ? iniciales(userData) : "U";
+  const dueno = esDueno(userData);
 
   const sidebarStyle = isMobile
     ? {
@@ -92,6 +118,8 @@ const Sidebar = ({ isMobile, isOpen, onClose }) => {
             {userData?.name} {userData?.lastName}
           </div>
           <div style={{ fontSize: 12, color: "#888" }}>{userData?.email}</div>
+          {/* En móvil la barra superior no muestra al usuario: el rol va aquí */}
+          {isMobile && <span style={styles.rol}>{nombreRol(userData)}</span>}
         </div>
       </div>
 
@@ -99,7 +127,7 @@ const Sidebar = ({ isMobile, isOpen, onClose }) => {
 
       {/* Navegación */}
       <nav style={{ flex: 1, overflowY: "auto", paddingBottom: 75 }}>
-        {links.map((link) => (
+        {links.filter((link) => dueno || !link.soloDueno).map((link) => (
           <NavLink
             key={link.to}
             to={link.to}
@@ -174,6 +202,19 @@ const styles = {
     fontWeight: "bold",
     fontSize: 16,
     flexShrink: 0,
+  },
+  rol: {
+    display: "inline-block",
+    marginTop: 4,
+    fontSize: 10,
+    fontWeight: 700,
+    color: "#6372ff",
+    background: "#f0f2ff",
+    border: "1px solid #d6dbff",
+    borderRadius: 6,
+    padding: "1px 7px",
+    textTransform: "uppercase",
+    letterSpacing: 0.3,
   },
   navLink: {
     display: "flex",

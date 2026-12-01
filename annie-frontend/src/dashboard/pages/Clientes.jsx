@@ -1,17 +1,16 @@
 import React, { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import axios from "../../api/axiosConfig";
-import useWindowWidth from "../../hooks/useWindowWidth";
+import useIsMobile from "../../hooks/useIsMobile";
+import useMensaje from "../../hooks/useMensaje";
+import useSesion from "../../hooks/useSesion";
+import { formatFechaDia, fullName, initials, money } from "../../utils/format";
+import { limpiarRFC, sinRFCReal, validarRFC } from "../../utils/rfc";
+import { fechaVenta } from "../../utils/ventas";
+import { avisarDatosActualizados } from "../../utils/eventos";
 
-// Validación de RFC en el cliente (espejo del backend)
-const RFC_FISICA = /^[A-ZÑ&]{4}[0-9]{2}(0[1-9]|1[0-2])(0[1-9]|[12][0-9]|3[01])[A-Z0-9]{2}[0-9A]$/;
-const RFC_MORAL  = /^[A-ZÑ&]{3}[0-9]{2}(0[1-9]|1[0-2])(0[1-9]|[12][0-9]|3[01])[A-Z0-9]{2}[0-9A]$/;
-const limpiarRFC = (r) => String(r || "").toUpperCase().replace(/[\s-]/g, "");
-const rfcValido = (rfc, tipo) => {
-  const c = limpiarRFC(rfc);
-  if (tipo === "moral") return RFC_MORAL.test(c);
-  return RFC_FISICA.test(c); // por defecto persona física
-};
+// Persona física por defecto (es el formato que se pide si no se eligió otro)
+const rfcValido = (rfc, tipo) => validarRFC(rfc, tipo === "moral" ? "moral" : "fisica") === null;
 
 const camposIniciales = {
   name: "", lastName: "", email: "", phone: "",
@@ -27,29 +26,29 @@ const Clientes = () => {
   const [form, setForm]               = useState(camposIniciales);
   const [editId, setEditId]           = useState(null);
   const [error, setError]             = useState("");
-  const [success, setSuccess]         = useState("");
+  const [success, mostrarExito]       = useMensaje();
   const [busqueda, setBusqueda]       = useState("");
   const [confirmId, setConfirmId]     = useState(null);
   const [hoveredRow, setHoveredRow]   = useState(null);
-  const w = useWindowWidth();
-  const isMobile = w < 768;
+  // true mientras se guarda o elimina (evita mandar el formulario dos veces)
+  const [guardando, setGuardando]     = useState(false);
+  const isMobile = useIsMobile();
+  // Un empleado da de alta y edita clientes, pero no los elimina ni toca el
+  // mayoreo / crédito (el backend ignora esos campos si los manda)
+  const { esDueno } = useSesion();
 
   const cargar = async () => {
     try {
       const [rc, rv, rp] = await Promise.all([axios.get("/clients"), axios.get("/sales"), axios.get("/profile")]);
       setClientes(rc.data);
       setVentas(rv.data);
-      setRfcGenerico(!!rp.data.business?.rfcGenerico);
+      // Sin RFC real = RFC vacío o el genérico del SAT
+      setRfcGenerico(sinRFCReal(rp.data.business));
     } catch { setError("Error al cargar clientes"); }
     finally { setLoading(false); }
   };
 
   useEffect(() => { cargar(); }, []);
-
-  const mostrarExito = (msg) => {
-    setSuccess(msg);
-    setTimeout(() => setSuccess(""), 3000);
-  };
 
   const handleChange = (e) => {
     const { name, value } = e.target;
@@ -58,34 +57,33 @@ const Clientes = () => {
 
   const handleSubmit = async (e) => {
     e.preventDefault();
-    setError(""); setSuccess("");
+    if (guardando) return; // ya hay un guardado en camino
+    setError(""); mostrarExito("");
 
-    // Validación extra para clientes de mayoreo / crédito
-    if (form.esMayoreo) {
+    // Validación extra para clientes de mayoreo / crédito (solo el dueño los
+    // configura; el empleado no ve esos campos)
+    if (esDueno && form.esMayoreo) {
       if (!form.rfc.trim()) return setError("El RFC es obligatorio para clientes de mayoreo / crédito");
-      if (!rfcValido(form.rfc, form.tipoPersona))
-        return setError(
-          form.tipoPersona === "moral"
-            ? "RFC de persona moral inválido (12 caracteres, ej. ABC010101XY9)"
-            : "RFC de persona física inválido (13 caracteres, ej. XAXX010101000)"
-        );
+      const errorRFC = validarRFC(form.rfc, form.tipoPersona === "moral" ? "moral" : "fisica");
+      if (errorRFC) return setError(errorRFC);
     }
 
-    // Construir payload
+    // Construir payload: el empleado solo manda los datos de contacto
     const payload = {
       name: form.name,
       lastName: form.lastName,
       email: form.email,
       phone: form.phone,
-      esMayoreo: form.esMayoreo,
     };
-    if (form.esMayoreo) {
+    if (esDueno) payload.esMayoreo = form.esMayoreo;
+    if (esDueno && form.esMayoreo) {
       payload.tipoPersona   = form.tipoPersona;
       payload.rfc           = limpiarRFC(form.rfc);
-      payload.razonSocial   = form.razonSocial;
+      payload.razonSocial   = form.tipoPersona === "moral" ? form.razonSocial : ""; // solo persona moral
       payload.limiteCredito = Number(form.limiteCredito) || 0;
     }
 
+    setGuardando(true);
     try {
       if (editId) {
         await axios.put(`/clients/${editId}`, payload);
@@ -97,9 +95,12 @@ const Clientes = () => {
       setForm(camposIniciales);
       setShowForm(false);
       setEditId(null);
+      avisarDatosActualizados();
       cargar();
     } catch (err) {
       setError(err.response?.data?.message || "Error al guardar cliente");
+    } finally {
+      setGuardando(false);
     }
   };
 
@@ -114,21 +115,24 @@ const Clientes = () => {
     });
     setEditId(c._id);
     setShowForm(true);
-    setError(""); setSuccess("");
+    setError(""); mostrarExito("");
     window.scrollTo({ top: 0, behavior: "smooth" });
   };
 
+  // Si el cliente ya tiene ventas o movimientos de crédito el backend solo lo
+  // oculta: desaparece de la lista, pero su historial se conserva
   const handleEliminar = async (id) => {
+    if (guardando) return;
+    setGuardando(true);
+    setError("");
     try {
-      await axios.delete(`/clients/${id}`);
-      mostrarExito("Cliente eliminado");
+      const res = await axios.delete(`/clients/${id}`);
+      mostrarExito(res.data?.message || "Cliente eliminado");
+      avisarDatosActualizados();
       cargar();
-    } catch { setError("Error al eliminar"); }
-    finally { setConfirmId(null); }
+    } catch (err) { setError(err.response?.data?.message || "Error al eliminar cliente"); }
+    finally { setConfirmId(null); setGuardando(false); }
   };
-
-  const inicial = (c) =>
-    ((c.name || "?").charAt(0) + (c.lastName || "").charAt(0)).toUpperCase();
 
   const clientesFiltrados = clientes.filter((c) => {
     const q = busqueda.toLowerCase();
@@ -150,7 +154,7 @@ const Clientes = () => {
     const vs = ventas.filter((v) => v.client && (v.client._id || v.client) === clienteId);
     const total = vs.reduce((a, v) => a + v.total, 0);
     const ultima = vs.length > 0
-      ? vs.reduce((a, v) => new Date(v.saleDate || v.createdAt) > new Date(a.saleDate || a.createdAt) ? v : a)
+      ? vs.reduce((a, v) => fechaVenta(v) > fechaVenta(a) ? v : a)
       : null;
     return { compras: vs.length, total, ultima };
   };
@@ -167,16 +171,18 @@ const Clientes = () => {
             <div style={styles.modalIcon}>
               <i className="fa fa-user-times" style={{ color: "#e05555", fontSize: 24 }} />
             </div>
-            <h5 style={{ margin: "0 0 6px", color: "#1a1a2e", fontSize: 16 }}>Eliminar cliente?</h5>
+            <h5 style={{ margin: "0 0 6px", color: "#1a1a2e", fontSize: 16 }}>¿Eliminar cliente?</h5>
             <p style={{ margin: "0 0 20px", color: "#888", fontSize: 13 }}>
-              Esta accion no se puede deshacer.
+              Esta acción no se puede deshacer.
             </p>
             <div style={{ display: "flex", gap: 10, justifyContent: "center" }}>
-              <button style={styles.btnModalCancel} onClick={() => setConfirmId(null)}>
+              <button style={styles.btnModalCancel} onClick={() => setConfirmId(null)} disabled={guardando}>
                 Cancelar
               </button>
-              <button style={styles.btnModalDelete} onClick={() => handleEliminar(confirmId)}>
-                <i className="fa fa-trash" style={{ marginRight: 7 }} />Si, eliminar
+              <button style={{ ...styles.btnModalDelete, ...(guardando ? styles.btnDisabled : {}) }}
+                onClick={() => handleEliminar(confirmId)} disabled={guardando}>
+                <i className={`fa ${guardando ? "fa-spinner fa-spin" : "fa-trash"}`} style={{ marginRight: 7 }} />
+                {guardando ? "Eliminando..." : "Sí, eliminar"}
               </button>
             </div>
           </div>
@@ -214,7 +220,7 @@ const Clientes = () => {
           {[
             { icon: "fa-users",        bg: "#f0f2ff", color: "#6372ff", val: clientes.length, label: "Total clientes"    },
             { icon: "fa-envelope",     bg: "#e8f5e9", color: "#27ae60", val: conEmail,         label: "Con email"         },
-            { icon: "fa-phone",        bg: "#fff8e1", color: "#f9a825", val: conPhone,         label: "Con telefono"      },
+            { icon: "fa-phone",        bg: "#fff8e1", color: "#f9a825", val: conPhone,         label: "Con teléfono"      },
             { icon: "fa-check-circle", bg: "#e3f2fd", color: "#1976d2", val: completos,        label: "Contacto completo" },
           ].map(({ icon, bg, color, val, label }) => (
             <div key={label} style={styles.kpiCard}>
@@ -262,99 +268,101 @@ const Clientes = () => {
               </div>
               <div style={styles.fieldWrap}>
                 <label style={styles.label}>
-                  <i className="fa fa-phone" style={styles.labelIcon} />Telefono
+                  <i className="fa fa-phone" style={styles.labelIcon} />Teléfono
                 </label>
                 <input style={styles.input} name="phone" value={form.phone}
                   onChange={handleChange} placeholder="Ej: 555-123-4567" />
               </div>
             </div>
 
-            {/* ── Mayoreo / crédito ──────────────────────────────── */}
-            <div style={{ marginTop: 16, padding: 16, background: "#f8f9ff", border: "1.5px solid #eef0ff", borderRadius: 10 }}>
-              <label style={{ display: "flex", alignItems: "center", gap: 10, cursor: rfcGenerico ? "not-allowed" : "pointer", userSelect: "none", opacity: rfcGenerico ? 0.6 : 1 }}>
-                <input type="checkbox" checked={form.esMayoreo} disabled={rfcGenerico}
-                  onChange={(e) => setForm((p) => ({ ...p, esMayoreo: e.target.checked }))}
-                  style={{ width: 18, height: 18, accentColor: "#6372ff", cursor: rfcGenerico ? "not-allowed" : "pointer" }} />
-                <span style={{ fontWeight: 700, color: "#1a1a2e", fontSize: 14 }}>
-                  <i className="fa fa-credit-card" style={{ color: "#6372ff", marginRight: 8 }} />
-                  Cliente de mayoreo (con línea de crédito)
-                </span>
-              </label>
+            {/* ── Mayoreo / crédito (solo el dueño) ─────────────── */}
+            {esDueno && (
+              <div style={{ marginTop: 16, padding: 16, background: "#f8f9ff", border: "1.5px solid #eef0ff", borderRadius: 10 }}>
+                <label style={{ display: "flex", alignItems: "center", gap: 10, cursor: rfcGenerico ? "not-allowed" : "pointer", userSelect: "none", opacity: rfcGenerico ? 0.6 : 1 }}>
+                  <input type="checkbox" checked={form.esMayoreo} disabled={rfcGenerico}
+                    onChange={(e) => setForm((p) => ({ ...p, esMayoreo: e.target.checked }))}
+                    style={{ width: 18, height: 18, accentColor: "#6372ff", cursor: rfcGenerico ? "not-allowed" : "pointer" }} />
+                  <span style={{ fontWeight: 700, color: "#1a1a2e", fontSize: 14 }}>
+                    <i className="fa fa-credit-card" style={{ color: "#6372ff", marginRight: 8 }} />
+                    Cliente de mayoreo (con línea de crédito)
+                  </span>
+                </label>
 
-              {rfcGenerico && (
-                <div style={{ marginTop: 10, fontSize: 12, color: "#c0392b", display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                  <i className="fa fa-exclamation-circle" />
-                  Necesitas configurar el RFC real de tu negocio para poder dar crédito.
-                  <Link to="/dashboard/mi-negocio" style={{ color: "#c0392b", fontWeight: 700, textDecoration: "underline" }}>
-                    Configurar RFC →
-                  </Link>
-                </div>
-              )}
-
-              {form.esMayoreo && (
-                <div style={{ marginTop: 16, display: "flex", flexDirection: "column", gap: 16 }}>
-                  {/* Tipo de persona */}
-                  <div>
-                    <label style={styles.label}><i className="fa fa-id-card" style={styles.labelIcon} />Tipo de persona *</label>
-                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                      {[
-                        { v: "fisica", l: "Persona física", ico: "fa-user" },
-                        { v: "moral",  l: "Persona moral",  ico: "fa-building" },
-                      ].map(({ v, l, ico }) => (
-                        <button key={v} type="button"
-                          onClick={() => setForm((p) => ({ ...p, tipoPersona: v }))}
-                          style={{
-                            display: "inline-flex", alignItems: "center", gap: 8,
-                            padding: "9px 16px", borderRadius: 8, fontSize: 13, fontWeight: 600, cursor: "pointer",
-                            border: form.tipoPersona === v ? "1.5px solid transparent" : "1.5px solid #e0e0e0",
-                            background: form.tipoPersona === v ? "linear-gradient(to right,#6372ff,#5ca9fb)" : "#fff",
-                            color: form.tipoPersona === v ? "#fff" : "#666",
-                          }}>
-                          <i className={`fa ${ico}`} style={{ fontSize: 12 }} />{l}
-                        </button>
-                      ))}
-                    </div>
+                {rfcGenerico && (
+                  <div style={{ marginTop: 10, fontSize: 12, color: "#c0392b", display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                    <i className="fa fa-exclamation-circle" />
+                    Necesitas configurar el RFC real de tu negocio para poder dar crédito.
+                    <Link to="/dashboard/mi-negocio" style={{ color: "#c0392b", fontWeight: 700, textDecoration: "underline" }}>
+                      Configurar RFC →
+                    </Link>
                   </div>
+                )}
 
-                  <div className="dash-form-grid" style={styles.formGrid}>
-                    <div style={styles.fieldWrap}>
-                      <label style={styles.label}><i className="fa fa-id-card-o" style={styles.labelIcon} />RFC *</label>
-                      <input
-                        style={{ ...styles.input, textTransform: "uppercase",
-                          borderColor: form.rfc && !rfcValido(form.rfc, form.tipoPersona) ? "#e05555" : "#e8e8e8" }}
-                        name="rfc" value={form.rfc}
-                        onChange={(e) => setForm((p) => ({ ...p, rfc: e.target.value.toUpperCase() }))}
-                        maxLength={13}
-                        placeholder={form.tipoPersona === "moral" ? "12 caracteres" : "13 caracteres"} />
-                      {form.rfc && (
-                        <span style={{ fontSize: 11, marginTop: 4, fontWeight: 600,
-                          color: rfcValido(form.rfc, form.tipoPersona) ? "#27ae60" : "#e05555" }}>
-                          <i className={`fa ${rfcValido(form.rfc, form.tipoPersona) ? "fa-check-circle" : "fa-exclamation-circle"}`} style={{ marginRight: 5 }} />
-                          {rfcValido(form.rfc, form.tipoPersona) ? "RFC válido" : "Formato inválido"}
-                        </span>
+                {form.esMayoreo && (
+                  <div style={{ marginTop: 16, display: "flex", flexDirection: "column", gap: 16 }}>
+                    {/* Tipo de persona */}
+                    <div>
+                      <label style={styles.label}><i className="fa fa-id-card" style={styles.labelIcon} />Tipo de persona *</label>
+                      <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                        {[
+                          { v: "fisica", l: "Persona física", ico: "fa-user" },
+                          { v: "moral",  l: "Persona moral",  ico: "fa-building" },
+                        ].map(({ v, l, ico }) => (
+                          <button key={v} type="button"
+                            onClick={() => setForm((p) => ({ ...p, tipoPersona: v }))}
+                            style={{
+                              display: "inline-flex", alignItems: "center", gap: 8,
+                              padding: "9px 16px", borderRadius: 8, fontSize: 13, fontWeight: 600, cursor: "pointer",
+                              border: form.tipoPersona === v ? "1.5px solid transparent" : "1.5px solid #e0e0e0",
+                              background: form.tipoPersona === v ? "linear-gradient(to right,#6372ff,#5ca9fb)" : "#fff",
+                              color: form.tipoPersona === v ? "#fff" : "#666",
+                            }}>
+                            <i className={`fa ${ico}`} style={{ fontSize: 12 }} />{l}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="dash-form-grid" style={styles.formGrid}>
+                      <div style={styles.fieldWrap}>
+                        <label style={styles.label}><i className="fa fa-id-card-o" style={styles.labelIcon} />RFC *</label>
+                        <input
+                          style={{ ...styles.input, textTransform: "uppercase",
+                            borderColor: form.rfc && !rfcValido(form.rfc, form.tipoPersona) ? "#e05555" : "#e8e8e8" }}
+                          name="rfc" value={form.rfc}
+                          onChange={(e) => setForm((p) => ({ ...p, rfc: e.target.value.toUpperCase() }))}
+                          maxLength={13}
+                          placeholder={form.tipoPersona === "moral" ? "12 caracteres" : "13 caracteres"} />
+                        {form.rfc && (
+                          <span style={{ fontSize: 11, marginTop: 4, fontWeight: 600,
+                            color: rfcValido(form.rfc, form.tipoPersona) ? "#27ae60" : "#e05555" }}>
+                            <i className={`fa ${rfcValido(form.rfc, form.tipoPersona) ? "fa-check-circle" : "fa-exclamation-circle"}`} style={{ marginRight: 5 }} />
+                            {rfcValido(form.rfc, form.tipoPersona) ? "RFC válido" : "Formato inválido"}
+                          </span>
+                        )}
+                      </div>
+                      <div style={styles.fieldWrap}>
+                        <label style={styles.label}><i className="fa fa-credit-card" style={styles.labelIcon} />Límite de crédito</label>
+                        <input style={styles.input} name="limiteCredito" type="number" min="0" step="0.01"
+                          value={form.limiteCredito} onChange={handleChange} placeholder="0.00" />
+                      </div>
+                      {form.tipoPersona === "moral" && (
+                        <div style={{ ...styles.fieldWrap, gridColumn: "1 / -1" }}>
+                          <label style={styles.label}><i className="fa fa-building" style={styles.labelIcon} />Razón social</label>
+                          <input style={styles.input} name="razonSocial" value={form.razonSocial}
+                            onChange={handleChange} placeholder="Ej: Distribuidora Ejemplo S.A. de C.V." />
+                        </div>
                       )}
                     </div>
-                    <div style={styles.fieldWrap}>
-                      <label style={styles.label}><i className="fa fa-credit-card" style={styles.labelIcon} />Límite de crédito</label>
-                      <input style={styles.input} name="limiteCredito" type="number" min="0" step="0.01"
-                        value={form.limiteCredito} onChange={handleChange} placeholder="0.00" />
-                    </div>
-                    {form.tipoPersona === "moral" && (
-                      <div style={{ ...styles.fieldWrap, gridColumn: "1 / -1" }}>
-                        <label style={styles.label}><i className="fa fa-building" style={styles.labelIcon} />Razón social</label>
-                        <input style={styles.input} name="razonSocial" value={form.razonSocial}
-                          onChange={handleChange} placeholder="Ej: Distribuidora Ejemplo S.A. de C.V." />
-                      </div>
-                    )}
                   </div>
-                </div>
-              )}
-            </div>
+                )}
+              </div>
+            )}
 
             <div style={{ marginTop: 16, display: "flex", gap: 10 }}>
-              <button type="submit" style={styles.btnSuccess}>
-                <i className={`fa ${editId ? "fa-save" : "fa-check"}`} style={{ marginRight: 8 }} />
-                {editId ? "Guardar cambios" : "Registrar cliente"}
+              <button type="submit" style={{ ...styles.btnSuccess, ...(guardando ? styles.btnDisabled : {}) }} disabled={guardando}>
+                <i className={`fa ${guardando ? "fa-spinner fa-spin" : editId ? "fa-save" : "fa-check"}`} style={{ marginRight: 8 }} />
+                {guardando ? "Guardando..." : editId ? "Guardar cambios" : "Registrar cliente"}
               </button>
               <button type="button" style={styles.btnCancel}
                 onClick={() => { setShowForm(false); setEditId(null); setForm(camposIniciales); }}>
@@ -372,7 +380,7 @@ const Clientes = () => {
             <i className="fa fa-search" style={styles.searchIcon} />
             <input
               style={styles.searchInput}
-              placeholder="Buscar por nombre, email o telefono..."
+              placeholder="Buscar por nombre, email o teléfono..."
               value={busqueda}
               onChange={(e) => setBusqueda(e.target.value)}
             />
@@ -392,8 +400,8 @@ const Clientes = () => {
       {clientes.length === 0 ? (
         <div style={styles.empty}>
           <i className="fa fa-users" style={{ fontSize: 40, color: "#d0d4ff", display: "block", marginBottom: 12 }} />
-          <div style={{ fontWeight: 600, color: "#555", marginBottom: 4 }}>Aun no tienes clientes</div>
-          <div style={{ color: "#aaa", fontSize: 13 }}>Agrega tu primer cliente con el boton de arriba</div>
+          <div style={{ fontWeight: 600, color: "#555", marginBottom: 4 }}>Aún no tienes clientes</div>
+          <div style={{ color: "#aaa", fontSize: 13 }}>Agrega tu primer cliente con el botón de arriba</div>
         </div>
       ) : isMobile ? (
         /* Vista cards en móvil */
@@ -407,9 +415,9 @@ const Clientes = () => {
             return (
               <div key={c._id} style={{ background: "#fff", borderRadius: 12, padding: 16, boxShadow: "0 2px 8px rgba(0,0,0,0.07)" }}>
                 <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 12 }}>
-                  <div style={styles.avatar}>{inicial(c)}</div>
+                  <div style={styles.avatar}>{initials(c)}</div>
                   <div style={{ flex: 1 }}>
-                    <strong style={{ color: "#1a1a2e", fontSize: 14 }}>{c.name} {c.lastName || ""}</strong>
+                    <strong style={{ color: "#1a1a2e", fontSize: 14 }}>{fullName(c)}</strong>
                     {c.esMayoreo && (
                       <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 3 }}>
                         <span style={styles.badgeMayoreo}>
@@ -432,7 +440,7 @@ const Clientes = () => {
                     </span>
                   )}
                   {st.compras > 0 ? (
-                    <span style={{ fontSize: 12, fontWeight: 700, color: "#6372ff" }}>${st.total.toFixed(2)} · {st.compras} compra{st.compras !== 1 ? "s" : ""}</span>
+                    <span style={{ fontSize: 12, fontWeight: 700, color: "#6372ff" }}>{money(st.total)} · {st.compras} compra{st.compras !== 1 ? "s" : ""}</span>
                   ) : (
                     <span style={{ fontSize: 12, color: "#ccc" }}>Sin compras</span>
                   )}
@@ -441,9 +449,11 @@ const Clientes = () => {
                   <button style={{ ...styles.btnEdit, flex: 1, justifyContent: "center" }} onClick={() => handleEditar(c)}>
                     <i className="fa fa-pencil" style={{ marginRight: 5 }} />Editar
                   </button>
-                  <button style={{ ...styles.btnDelete, flex: 1, justifyContent: "center" }} onClick={() => setConfirmId(c._id)}>
-                    <i className="fa fa-trash" style={{ marginRight: 5 }} />Eliminar
-                  </button>
+                  {esDueno && (
+                    <button style={{ ...styles.btnDelete, flex: 1, justifyContent: "center" }} onClick={() => setConfirmId(c._id)}>
+                      <i className="fa fa-trash" style={{ marginRight: 5 }} />Eliminar
+                    </button>
+                  )}
                 </div>
               </div>
             );
@@ -480,10 +490,10 @@ const Clientes = () => {
                   }}>
                   <td style={styles.td}>
                     <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-                      <div style={styles.avatar}>{inicial(c)}</div>
+                      <div style={styles.avatar}>{initials(c)}</div>
                       <div>
                         <strong style={{ color: "#1a1a2e", fontSize: 14 }}>
-                          {c.name} {c.lastName || ""}
+                          {fullName(c)}
                         </strong>
                         {c.esMayoreo && (
                           <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 2 }}>
@@ -523,7 +533,7 @@ const Clientes = () => {
                         <td style={styles.td}>
                           {st.compras > 0 ? (
                             <div style={{ display: "flex", flexDirection: "column", gap: 1 }}>
-                              <span style={{ fontWeight: 700, color: "#6372ff", fontSize: 13 }}>${st.total.toFixed(2)}</span>
+                              <span style={{ fontWeight: 700, color: "#6372ff", fontSize: 13 }}>{money(st.total)}</span>
                               <span style={{ fontSize: 11, color: "#9599b3" }}>{st.compras} compra{st.compras !== 1 ? "s" : ""}</span>
                             </div>
                           ) : <span style={{ color: "#ccc", fontSize: 12 }}>Sin compras</span>}
@@ -531,7 +541,7 @@ const Clientes = () => {
                         <td style={styles.td}>
                           {st.ultima ? (
                             <span style={{ fontSize: 12, color: "#9599b3" }}>
-                              {new Date(st.ultima.saleDate || st.ultima.createdAt).toLocaleDateString("es-MX", { day: "2-digit", month: "short", year: "numeric" })}
+                              {formatFechaDia(fechaVenta(st.ultima))}
                             </span>
                           ) : <span style={{ color: "#ccc", fontSize: 12 }}>--</span>}
                         </td>
@@ -542,9 +552,11 @@ const Clientes = () => {
                     <button style={styles.btnEdit} onClick={() => handleEditar(c)}>
                       <i className="fa fa-pencil" style={{ marginRight: 5 }} />Editar
                     </button>
-                    <button style={styles.btnDelete} onClick={() => setConfirmId(c._id)}>
-                      <i className="fa fa-trash" style={{ marginRight: 5 }} />Eliminar
-                    </button>
+                    {esDueno && (
+                      <button style={styles.btnDelete} onClick={() => setConfirmId(c._id)}>
+                        <i className="fa fa-trash" style={{ marginRight: 5 }} />Eliminar
+                      </button>
+                    )}
                   </td>
                 </tr>
               ))}
@@ -572,6 +584,7 @@ const styles = {
     borderRadius: 8, padding: "10px 20px", cursor: "pointer", fontWeight: 600, fontSize: 14,
     display: "inline-flex", alignItems: "center",
   },
+  btnDisabled: { opacity: 0.6, cursor: "not-allowed" },
   btnEdit: {
     background: "#f4f6ff", color: "#6372ff", border: "1px solid #c8ccff",
     borderRadius: 6, padding: "5px 12px", cursor: "pointer", fontSize: 12,

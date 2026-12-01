@@ -1,9 +1,16 @@
 const express = require('express');
 const router = express.Router();
+const { responderError, validarId } = require('../utils/errores');
 const authMiddleware = require('../middleware/authMiddleware');
+const { soloDueno } = authMiddleware;
 const Client = require('../models/Client');
 const Business = require('../models/Business');
+const Sale = require('../models/Sale');
+const CreditMovement = require('../models/CreditMovement');
 const { validarRFC, esRFCGenerico } = require('../utils/rfc');
+
+// Un id mal formado responde 404 (no 500)
+router.param('id', validarId('Cliente no encontrado'));
 
 // Construye/valida los datos fiscales y de crédito a partir del body.
 // Devuelve { data, error }. Si error !== null, responde 400 con ese mensaje.
@@ -57,6 +64,9 @@ async function construirDatosCredito(body, actual = {}, ownerId) {
     if (Number.isNaN(limite) || limite < 0) {
       return { error: 'El límite de crédito debe ser un número mayor o igual a 0' };
     }
+    if (limite < (actual.saldo || 0)) {
+      return { error: `El límite ($${limite.toFixed(2)}) no puede ser menor al saldo actual ($${actual.saldo.toFixed(2)})` };
+    }
     data.limiteCredito = limite;
   }
 
@@ -75,7 +85,7 @@ async function construirDatosCredito(body, actual = {}, ownerId) {
 
     // El negocio necesita un RFC real (no el genérico) para poder facturar,
     // y sin poder facturar no tiene sentido ofrecer crédito.
-    if (body.esMayoreo !== undefined && ownerId) {
+    if (body.esMayoreo !== undefined && !actual.esMayoreo && ownerId) {
       const business = await Business.findOne({ owner: ownerId });
       if (!business?.rfc || esRFCGenerico(business.rfc)) {
         return {
@@ -88,26 +98,30 @@ async function construirDatosCredito(body, actual = {}, ownerId) {
   return { data };
 }
 
+// Los datos fiscales y de crédito (esMayoreo, limiteCredito, rfc, tipoPersona,
+// razonSocial) solo los define el dueño. Si un empleado los manda se ignoran,
+// sin error: de su petición solo se aplican los datos básicos del cliente.
+const datosCredito = (req, actual) =>
+  req.esDueno ? construirDatosCredito(req.body, actual, req.ownerId) : { data: {} };
+
 // ── GET /clients — listar todos los clientes del usuario ──────────
 router.get('/', authMiddleware, async (req, res) => {
   try {
-    const clients = await Client.find({ owner: req.user.id }).sort({ createdAt: -1 });
+    const clients = await Client.find({ owner: req.ownerId, activo: { $ne: false } }).sort({ createdAt: -1 });
     res.json(clients);
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ message: 'Error al obtener clientes' });
+    responderError(res, err, 'Error al obtener clientes');
   }
 });
 
 // ── GET /clients/:id — obtener un cliente ─────────────────────────
 router.get('/:id', authMiddleware, async (req, res) => {
   try {
-    const client = await Client.findOne({ _id: req.params.id, owner: req.user.id });
+    const client = await Client.findOne({ _id: req.params.id, owner: req.ownerId, activo: { $ne: false } });
     if (!client) return res.status(404).json({ message: 'Cliente no encontrado' });
     res.json(client);
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ message: 'Error al obtener cliente' });
+    responderError(res, err, 'Error al obtener cliente');
   }
 });
 
@@ -119,33 +133,32 @@ router.post('/', authMiddleware, async (req, res) => {
     if (!name)
       return res.status(400).json({ message: 'El nombre del cliente es obligatorio' });
 
-    const { data, error } = await construirDatosCredito(req.body, {}, req.user.id);
+    const { data, error } = await datosCredito(req, {});
     if (error) return res.status(400).json({ message: error });
 
     const client = new Client({
       name, lastName, email, phone, address, notes,
       ...data,
       saldo: 0, // el saldo siempre arranca en 0; se maneja por movimientos
-      owner: req.user.id,
+      owner: req.ownerId,
     });
     await client.save();
 
     res.status(201).json(client);
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ message: 'Error al crear cliente' });
+    responderError(res, err, 'Error al crear cliente');
   }
 });
 
 // ── PUT /clients/:id — actualizar cliente ─────────────────────────
 router.put('/:id', authMiddleware, async (req, res) => {
   try {
-    const actual = await Client.findOne({ _id: req.params.id, owner: req.user.id });
+    const actual = await Client.findOne({ _id: req.params.id, owner: req.ownerId, activo: { $ne: false } });
     if (!actual) return res.status(404).json({ message: 'Cliente no encontrado' });
 
     const { name, lastName, email, phone, address, notes } = req.body;
 
-    const { data, error } = await construirDatosCredito(req.body, actual, req.user.id);
+    const { data, error } = await datosCredito(req, actual);
     if (error) return res.status(400).json({ message: error });
 
     // Solo actualizamos los campos básicos que vengan definidos
@@ -159,22 +172,21 @@ router.put('/:id', authMiddleware, async (req, res) => {
     // NOTA: 'saldo' nunca se actualiza aquí; se gestiona en /credits
 
     const client = await Client.findOneAndUpdate(
-      { _id: req.params.id, owner: req.user.id },
+      { _id: req.params.id, owner: req.ownerId },
       update,
-      { new: true, runValidators: true }
+      { returnDocument: 'after', runValidators: true }
     );
 
     res.json(client);
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ message: 'Error al actualizar cliente' });
+    responderError(res, err, 'Error al actualizar cliente');
   }
 });
 
-// ── DELETE /clients/:id — eliminar cliente ────────────────────────
-router.delete('/:id', authMiddleware, async (req, res) => {
+// ── DELETE /clients/:id — eliminar cliente (solo el dueño) ────────
+router.delete('/:id', authMiddleware, soloDueno, async (req, res) => {
   try {
-    const client = await Client.findOne({ _id: req.params.id, owner: req.user.id });
+    const client = await Client.findOne({ _id: req.params.id, owner: req.ownerId, activo: { $ne: false } });
     if (!client) return res.status(404).json({ message: 'Cliente no encontrado' });
 
     // No permitir borrar un cliente que aún debe dinero
@@ -184,11 +196,20 @@ router.delete('/:id', authMiddleware, async (req, res) => {
       });
     }
 
-    await client.deleteOne();
+    // Con historial (ventas o movimientos de crédito) solo se oculta, para que
+    // sus tickets y su estado de cuenta se conserven
+    const conHistorial =
+      (await Sale.exists({ client: client._id, owner: req.ownerId })) ||
+      (await CreditMovement.exists({ client: client._id, owner: req.ownerId }));
+    if (conHistorial) {
+      client.activo = false;
+      await client.save();
+    } else {
+      await client.deleteOne();
+    }
     res.json({ message: 'Cliente eliminado correctamente' });
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ message: 'Error al eliminar cliente' });
+    responderError(res, err, 'Error al eliminar cliente');
   }
 });
 

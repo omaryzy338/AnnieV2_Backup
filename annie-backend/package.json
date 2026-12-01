@@ -4,8 +4,13 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "dev": "nodemon server.js",
-    "seed:demo": "node scripts/seedDemo.js"
+    "dev": "node --watch server.js",
+    "seed:demo": "node scripts/seedDemo.js",
+    "test": "node --test --test-concurrency=1 \"test/**/*.test.js\"",
+    "dev:memoria": "node scripts/servidorMemoria.js",
+    "test:nube": "node --test --test-concurrency=1 \"test/**/*.test.js\"",
+    "probar:conexion": "node scripts/probarConexion.js",
+    "dev:nube-pruebas": "node scripts/servidorPruebasNube.js"
   },
   "keywords": [],
   "author": "",
@@ -20,5 +25,9 @@
     "jsonwebtoken": "^9.0.3",
     "mongoose": "^9.2.2",
     "multer": "^2.1.1"
+  },
+  "devDependencies": {
+    "mongodb-memory-server": "^11.3.0",
+    "supertest": "^7.3.1"
   }
 }
