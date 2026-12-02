@@ -48,7 +48,9 @@
           "photosPermission": "Annie usa tus fotos para la imagen de tus productos y el logo de tu negocio.",
           "cameraPermission": "Annie usa la cámara para tomar la foto de tus productos."
         }
-      ]
+      ],
+      "expo-image",
+      "expo-sharing"
     ],
     "experiments": {
       "typedRoutes": true,
